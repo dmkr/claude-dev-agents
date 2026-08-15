@@ -32,6 +32,46 @@
 #
 # Verify each branch by running it, not by reading docs: a clean call, a bad
 # model id, a timeout, and a response wrapped in prose.
+#
+# ── VERIFIED against codex-cli 0.147.0 on this machine ──────────────────────
+#
+# Invocation:   `codex exec -` reads the prompt from stdin (as `claude -p -`).
+#               Useful flags: --sandbox read-only (no writes), --ephemeral (no
+#               session files), --skip-git-repo-check, -o FILE (final message
+#               written to FILE), --json (JSONL events on stdout).
+#
+# Output shape: DIFFERENT from Claude. stdout carries JSONL events only with
+#               --json; the human transcript goes to STDERR; the final assistant
+#               message goes only where -o points. There is no single envelope.
+#
+# Failure:      OPPOSITE of Claude. codex exits NON-ZERO (1) on failure, and in
+#               --json mode emits {"type":"error","message":"..."} events.
+#               Claude exits 0 with is_error in the body. An adapter that copied
+#               the Claude logic would read a failed codex run as a clean pass.
+#
+# Retries:      The default retry loop is slow and eats the fail-open budget: an
+#               unauthenticated call took 19s across 9 reconnect attempts. These
+#               are PER-PROVIDER keys (top-level ones are silently ignored):
+#                 -c model_providers.<p>.request_max_retries=N
+#                 -c model_providers.<p>.stream_max_retries=N
+#               Measured time-to-failure: default 19s (9 reconnects), N=1 -> 1s
+#               (0 reconnects), N=0 -> 0s. Default here is 1: fast, but still
+#               tolerant of a single blip.
+#
+# Config:       ~/.codex/config.toml (TOML, not JSON — provider_setting_env
+#               cannot reuse jq). CODEX_HOME relocates it; verified honoured.
+#               Unknown keys are accepted silently unless --strict-config, and
+#               --strict-config validates the FILE only, not -c overrides.
+#
+# Default model on this machine: gpt-5.6-sol. `codex exec review` exists as a
+# purpose-built review subcommand and is worth evaluating against our prompt.
+# `--output-schema FILE` can enforce the final response shape, which would make
+# the prose-wrapping salvage in run_review unnecessary on this provider.
+#
+# ── STILL UNVERIFIED (needs an authenticated call) ──────────────────────────
+# Success-path event names, whether -o is written reliably, whether a bad model
+# id is distinguishable from an auth failure, and whether --output-schema truly
+# yields bare JSON. Until those are checked this file stays a fail-loud stub.
 
 provider_cli() { echo "codex"; }
 
@@ -43,7 +83,16 @@ provider_setting_env() { printf ''; }
 
 provider_backend() { echo "unimplemented"; }
 
-provider_init_perf_args() { CLAUDE_AGENTS_PERF_ARGS=(); }
+# Measured: default retries cost 19s per failure, N=1 costs 1s. Keys are
+# per-provider; CLAUDE_AGENTS_CODEX_PROVIDER selects which provider block.
+provider_init_perf_args() {
+  local p="${CLAUDE_AGENTS_CODEX_PROVIDER:-openai}" n="${CLAUDE_AGENTS_CODEX_RETRIES:-1}"
+  CLAUDE_AGENTS_PERF_ARGS=(
+    --sandbox read-only --ephemeral --skip-git-repo-check
+    -c "model_providers.$p.request_max_retries=$n"
+    -c "model_providers.$p.stream_max_retries=$n"
+  )
+}
 
 # Must emit an envelope provider_error/provider_result can read, or empty.
 provider_raw() { _codex_unimplemented; printf ''; }
