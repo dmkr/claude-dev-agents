@@ -26,7 +26,7 @@ conventional-commits style message: a concise <=72-char subject line, a blank li
 then 1-3 short bullet points of what changed and why. Output only the message text.
 
 DIFF:
-$DIFF" | claude -p - --allowedTools "" 2>/dev/null || true)"
+$DIFF" | provider_text)"
 
 if [ -n "$DRAFT" ]; then
   printf '%s\n\n%s\n' "$DRAFT" "$(cat "$MSG_FILE")" > "$MSG_FILE"

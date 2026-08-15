@@ -82,6 +82,12 @@ LANGS="$(jq -r '.lang' "$TMP" | sort -u | grep -vE '^(_agnostic|_other)$' || tru
 # ---- language-agnostic pass ----
 # Feed Claude the whole corpus and ask ONLY for cross-cutting lessons, so
 # language-specific nits don't leak into the agnostic file.
+# NOTE: this script still invokes `claude` directly rather than going through
+# libexec/providers/. It is the one remaining provider-specific call site. Its
+# calls are long-running with a different timeout profile than the hooks, so
+# routing them through provider_text needs its own timeout decision and a full
+# mining run to verify — neither of which is done yet. On a non-Claude provider
+# the miner will therefore still use Claude.
 jq -s '.' "$TMP" | claude -p "You are distilling code-review feedback into a durable
 lessons file. The input is JSON review comments from many repositories and languages.
 Extract ONLY language-AGNOSTIC lessons: recurring principles that apply regardless of

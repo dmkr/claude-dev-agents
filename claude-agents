@@ -77,7 +77,7 @@ cmd_doctor() {
     echo "Review model:"
     # shellcheck source=libexec/lib.sh
     . "$LIBEXEC/lib.sh"
-    c_info "backend:  $(agents_backend)"
+    c_info "backend:  $(provider_backend)"
     c_info "resolved: $CLAUDE_AGENTS_MODEL_LABEL"
     c_info "effort:   ${CLAUDE_AGENTS_EFFORT:-<inherited from settings>}"
     c_info "timeout:  ${CLAUDE_AGENTS_TIMEOUT}s per call"
