@@ -21,6 +21,6 @@ DIFF:
 $DIFF"
 
 echo "── test-guardian (advisory) ─────────────────"
-printf '%s' "$PROMPT" | claude -p - --allowedTools "" 2>/dev/null || echo "(test-guardian skipped)"
+printf '%s' "$PROMPT" | provider_text || echo "(test-guardian skipped)"
 echo "─────────────────────────────────────────────"
 exit 0   # never blocks

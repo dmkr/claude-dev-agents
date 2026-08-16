@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  # Blocking. Runs offline — no credentials, no model calls — so it is safe on
+  # pull requests from forks and cannot be flaky on network or quota.
+  tests:
+    name: tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is not redundant: it ships bash 3.2, where an empty array
+        # expansion under `set -u` is an unbound-variable error. The hooks
+        # depend on the ${a[@]+"${a[@]}"} guard for exactly that reason, and
+        # only a 3.2 runner would catch its removal.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install jq
+        run: |
+          if command -v jq >/dev/null 2>&1; then
+            echo "jq present: $(jq --version)"
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y jq
+          else
+            brew install jq
+          fi
+
+      - name: Show bash version
+        run: |
+          echo "default bash: $(bash --version | head -1)"
+          echo "/bin/bash:    $(/bin/bash --version | head -1)"
+
+      - name: Run test suite
+        run: ./tests/run-tests.sh
+
+      # The suite must also pass under the interpreter the hooks actually get
+      # on a stock macOS, not just whatever bash the runner defaults to.
+      - name: Run test suite under /bin/bash
+        if: runner.os == 'macOS'
+        run: /bin/bash ./tests/run-tests.sh
+
+  # Advisory. Not required to merge: the existing scripts have never been
+  # linted, so making this blocking on day one would wall off unrelated work.
+  # Promote it to required once the backlog is clean.
+  shellcheck:
+    name: shellcheck (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint
+        run: |
+          shellcheck --severity=error \
+            claude-agents libexec/*.sh libexec/providers/*.sh tests/*.sh \
+            || echo "::warning::shellcheck reported error-level findings (advisory)"

@@ -24,6 +24,19 @@ claude-agents setup                        # one-time machine wiring
 cd ~/code/some-repo && claude-agents install   # per repo
 ```
 
+Pick the CLI that backs the agents (defaults to whichever is installed;
+`claude` wins if both are):
+
+```bash
+claude-agents setup --provider claude   # Anthropic Claude Code
+claude-agents setup --provider codex    # OpenAI Codex
+```
+
+The choice is recorded in `~/.config/claude-agents/config`, not just exported,
+because git hooks do not inherit a GUI client's environment. `CLAUDE_AGENTS_PROVIDER`
+still overrides the file for a one-off run, and `claude-agents doctor` reports
+which provider and binary are actually in use.
+
 ## Commands
 
 | Command | What it does |
@@ -76,8 +89,18 @@ One file generated for you:
 
 ## Notes
 
-- Hooks fail open: if Claude errors, the git operation proceeds. Only a clean
+- Hooks fail open: if the model errors, the git operation proceeds. Only a clean
   `error`-severity finding blocks a push. Override with `git push --no-verify`.
+- **Every skipped review is announced and recorded.** Failing open silently is
+  the failure mode this project keeps rediscovering, so a skip prints a red
+  banner and appends to `~/.local/state/claude-agents/skipped.log`
+  (`CLAUDE_AGENTS_SKIP_LOG` to relocate). `claude-agents status` reports the
+  count and the three most recent, so a skip is still findable long after the
+  push output has scrolled away. A clean review records nothing.
+- `CLAUDE_AGENTS_ON_SKIP` runs a command on each skip, with the reason in
+  `CLAUDE_AGENTS_SKIP_REASON` — e.g. a desktop notification:
+  `export CLAUDE_AGENTS_ON_SKIP='osascript -e "display notification \"$CLAUDE_AGENTS_SKIP_REASON\" with title \"review skipped\""'`
+  It is run best-effort: a notifier that fails or hangs can never block a push.
 - `claude -p` draws on the Agent SDK credit bucket, separate from interactive use.
 - Hooks run on Haiku for speed. Set `CLAUDE_AGENTS_MODEL` (e.g.
   `claude-opus-4-8`) to trade latency for a stronger review.

@@ -76,76 +76,73 @@ agent_only_docs() {
 # below, which is why the file is read before any of the fallbacks apply. The
 # file also survives the environment git hooks *don't* inherit — a GUI client
 # never sources ~/.zshrc, so an exported var alone silently reverts to default.
+# ------------------------------------------------------- config, then provider
+# Order matters. The config file has to be read BEFORE the adapter is sourced:
+#选 the provider first and the file could set CLAUDE_AGENTS_PROVIDER=codex
+# afterwards, leaving the variable saying "codex" while the claude adapter was
+# already loaded — every label, doctor line and ledger entry would then name a
+# CLI that never ran.
 CLAUDE_AGENTS_CONFIG="${CLAUDE_AGENTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-agents/config}"
 
-# Read env.<KEY> from Claude Code's settings files, later file winning. Bedrock
-# and Vertex are usually configured *there* rather than exported in the shell,
-# so a shell-env-only check silently concludes "first-party" and then probes ids
-# that cannot work on this account. Args: <KEY>.
-claude_setting_env() {
-  local key="$1" f v val=""
-  for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" \
-           ".claude/settings.json" ".claude/settings.local.json"; do
-    [ -r "$f" ] || continue
-    v="$(jq -r --arg k "$key" '.env[$k] // empty' "$f" 2>/dev/null)" || continue
-    [ -n "$v" ] && val="$v"
-  done
-  printf '%s' "$val"
-}
-
-# Shell env first, then Claude Code's settings. "0"/"false" count as off.
-claude_env_or_setting() {
-  local key="$1" v
-  eval "v=\"\${$key:-}\""
-  [ -z "$v" ] && v="$(claude_setting_env "$key")"
-  case "$v" in 0|false|False|FALSE) v="" ;; esac
-  printf '%s' "$v"
-}
-
-# bedrock | vertex | first_party
-agents_backend() {
-  if   [ -n "$(claude_env_or_setting CLAUDE_CODE_USE_BEDROCK)" ]; then echo bedrock
-  elif [ -n "$(claude_env_or_setting CLAUDE_CODE_USE_VERTEX)"  ]; then echo vertex
-  else echo first_party; fi
-}
-
-# Set-but-empty and unset are different answers here: an empty value is setup's
-# way of recording "this backend only works with Claude Code's own default, so
-# pass no --model". Falling through to the id-guessing below in that case would
-# reintroduce exactly the 404 setup just probed its way around — so track
-# whether the value was *defined* (${x+y}), not whether it is non-empty.
-_ca_env_defined="${CLAUDE_AGENTS_MODEL+yes}"
-_ca_env_value="${CLAUDE_AGENTS_MODEL:-}"
+# Environment beats the file, for both keys. Set-but-empty and unset are
+# different answers for the model: an empty value is setup recording "this
+# backend only works with the CLI's own default, so pass no --model", and
+# treating it as unset would reintroduce the 404 setup probed its way around.
+_ca_env_model_defined="${CLAUDE_AGENTS_MODEL+yes}"
+_ca_env_model="${CLAUDE_AGENTS_MODEL:-}"
+_ca_env_provider="${CLAUDE_AGENTS_PROVIDER:-}"
 if [ -r "$CLAUDE_AGENTS_CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CLAUDE_AGENTS_CONFIG"
 fi
-# Environment beats the file.
-[ -n "$_ca_env_defined" ] && CLAUDE_AGENTS_MODEL="$_ca_env_value"
+[ -n "$_ca_env_model_defined" ] && CLAUDE_AGENTS_MODEL="$_ca_env_model"
+[ -n "$_ca_env_provider" ] && CLAUDE_AGENTS_PROVIDER="$_ca_env_provider"
+
+# Which CLI backs the agents: env > config file > whichever binary is installed.
+# claude wins a tie so existing installs keep behaving exactly as before.
+CLAUDE_AGENTS_PROVIDER="${CLAUDE_AGENTS_PROVIDER:-}"
+if [ -z "$CLAUDE_AGENTS_PROVIDER" ]; then
+  if command -v claude >/dev/null 2>&1; then CLAUDE_AGENTS_PROVIDER=claude
+  elif command -v codex >/dev/null 2>&1; then CLAUDE_AGENTS_PROVIDER=codex
+  else CLAUDE_AGENTS_PROVIDER=claude; fi
+fi
+_ca_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -r "$_ca_lib_dir/providers/$CLAUDE_AGENTS_PROVIDER.sh" ]; then
+  # shellcheck disable=SC1090
+  . "$_ca_lib_dir/providers/$CLAUDE_AGENTS_PROVIDER.sh"
+else
+  echo "unknown provider: $CLAUDE_AGENTS_PROVIDER (no providers/$CLAUDE_AGENTS_PROVIDER.sh)" >&2
+  return 1 2>/dev/null || exit 1
+fi
+unset _ca_lib_dir
+
+# Shell env first, then the CLI's own settings files. "0"/"false" count as off.
+claude_env_or_setting() {
+  local key="$1" v
+  eval "v=\"\${$key:-}\""
+  [ -z "$v" ] && v="$(provider_setting_env "$key")"
+  case "$v" in 0|false|False|FALSE) v="" ;; esac
+  printf '%s' "$v"
+}
 
 if [ -z "${CLAUDE_AGENTS_MODEL+yes}" ]; then
   CLAUDE_AGENTS_MODEL="$(claude_env_or_setting ANTHROPIC_DEFAULT_HAIKU_MODEL)"
   [ -z "$CLAUDE_AGENTS_MODEL" ] \
     && CLAUDE_AGENTS_MODEL="$(claude_env_or_setting ANTHROPIC_SMALL_FAST_MODEL)"
-  # Only the first-party backend has an id we can safely assume.
-  if [ -z "$CLAUDE_AGENTS_MODEL" ] && [ "$(agents_backend)" = "first_party" ]; then
-    CLAUDE_AGENTS_MODEL="claude-haiku-4-5"
-  fi
+  # The adapter decides whether this backend has an id we can safely assume.
+  [ -z "$CLAUDE_AGENTS_MODEL" ] && CLAUDE_AGENTS_MODEL="$(provider_default_model)"
 fi
-unset _ca_env_defined _ca_env_value
+unset _ca_env_model_defined _ca_env_model _ca_env_provider
 
-# An empty model means "let Claude Code decide" — omit the flag entirely rather
-# than passing --model "". Built as an array so the empty case adds no argument.
+# An empty model means "let the CLI decide" — omit the flag entirely rather than
+# passing --model "". Built as an array so the empty case adds no argument.
 CLAUDE_AGENTS_MODEL_ARGS=()
-CLAUDE_AGENTS_MODEL_LABEL="Claude Code's default model"
+CLAUDE_AGENTS_MODEL_LABEL="$(provider_cli)'s default model"
 if [ -n "$CLAUDE_AGENTS_MODEL" ]; then
   CLAUDE_AGENTS_MODEL_ARGS=(--model "$CLAUDE_AGENTS_MODEL")
   CLAUDE_AGENTS_MODEL_LABEL="$CLAUDE_AGENTS_MODEL"
 fi
 
-# 90s was too tight: a 13.6k-char diff against Haiku measured 71s and 87s on
-# repeat runs, so ordinary latency variance alone pushed reviews over the cap —
-# and a timeout fails open, meaning the push went unreviewed.
 CLAUDE_AGENTS_TIMEOUT="${CLAUDE_AGENTS_TIMEOUT:-180}"
 
 # The hooks inherit interactive settings, including effortLevel. On a
@@ -159,18 +156,7 @@ CLAUDE_AGENTS_TIMEOUT="${CLAUDE_AGENTS_TIMEOUT:-180}"
 # older CLI. Set CLAUDE_AGENTS_EFFORT= (empty) to inherit your settings instead.
 CLAUDE_AGENTS_EFFORT="${CLAUDE_AGENTS_EFFORT-low}"
 CLAUDE_AGENTS_PERF_ARGS=()
-if command -v claude >/dev/null 2>&1; then
-  _ca_help="$(claude --help 2>/dev/null || true)"
-  case "$_ca_help" in
-    *--strict-mcp-config*) CLAUDE_AGENTS_PERF_ARGS+=(--strict-mcp-config) ;;
-  esac
-  if [ -n "$CLAUDE_AGENTS_EFFORT" ]; then
-    case "$_ca_help" in
-      *--effort*) CLAUDE_AGENTS_PERF_ARGS+=(--effort "$CLAUDE_AGENTS_EFFORT") ;;
-    esac
-  fi
-  unset _ca_help
-fi
+provider_init_perf_args
 
 # Run "$@" with a wall-clock limit (seconds), returning its stdout. Prefers
 # coreutils timeout/gtimeout; falls back to a portable background-and-kill so it
@@ -198,32 +184,15 @@ run_timeout() {
 # Run claude headless, no tools, return the raw envelope JSON (empty on timeout
 # or hard failure). Callers want claude_json; this exists so the doctor can read
 # the error fields too. Prompt via stdin.
-claude_raw() {
-  # ${a[@]+"${a[@]}"} — expanding an empty array is an unbound-variable error
-  # under `set -u` on bash 3.2 (what stock macOS ships), so guard the expansion.
-  run_timeout "$CLAUDE_AGENTS_TIMEOUT" \
-    claude -p - ${CLAUDE_AGENTS_MODEL_ARGS[@]+"${CLAUDE_AGENTS_MODEL_ARGS[@]}"} \
-    ${CLAUDE_AGENTS_PERF_ARGS[@]+"${CLAUDE_AGENTS_PERF_ARGS[@]}"} \
-    --allowedTools "" --output-format json 2>/dev/null || true
-}
+claude_raw() { provider_raw; }
 
 # Human-readable reason the last call failed, or empty if it didn't. A model id
 # this backend doesn't recognise surfaces here as a 404.
-claude_error() {
-  printf '%s' "$1" | jq -r '
-    if (.is_error // false) then
-      ((.api_error_status // .terminal_reason // "error") | tostring)
-        + ": " + ((.result // "unknown") | tostring | .[0:160])
-    else empty end' 2>/dev/null || true
-}
+claude_error() { provider_error "$1"; }
 
 # Extract the assistant text from a raw envelope, stripping code fences.
 # Args: <raw envelope>. Returns empty if the call errored.
-claude_result() {
-  printf '%s' "$1" \
-    | jq -r 'if (.is_error // false) then empty else (.result // empty) end' 2>/dev/null \
-    | sed 's/```json//g; s/```//g' || true
-}
+claude_result() { provider_result "$1"; }
 
 # Run claude headless, no tools, return raw text result (fail-open: any error,
 # non-JSON, or timeout yields empty output, never a non-zero exit). Prompt via stdin.
@@ -272,58 +241,19 @@ extract_json() {
 # pick on its own). One tiny call; a rejected id 404s with duration_api_ms 0, so
 # walking a candidate list is cheap. Short timeout — we're testing reachability,
 # not waiting out a real generation.
-probe_model() {
-  local id="${1:-}" raw args=()
-  [ -n "$id" ] && args=(--model "$id")
-  raw="$(printf 'Reply with the single word: ok' \
-    | run_timeout "${CLAUDE_AGENTS_PROBE_TIMEOUT:-30}" \
-      claude -p - ${args[@]+"${args[@]}"} --allowedTools "" --output-format json 2>/dev/null || true)"
-  [ -n "$raw" ] && [ -z "$(claude_error "$raw")" ]
-}
+probe_model() { provider_probe "${1:-}"; }
 
 # Ask Claude Code itself which model ids it uses on this backend: one call with
 # no --model, then read the modelUsage keys off the response. This is the only
 # discovery path that works uniformly across first-party, Bedrock, and Vertex —
 # no id formats to guess, no cloud CLI required, and the ids are known-valid
 # because they were just used. Prints one id per line, fastest-class first.
-models_in_use() {
-  local raw
-  raw="$(printf 'Reply with the single word: ok' \
-    | run_timeout "${CLAUDE_AGENTS_PROBE_TIMEOUT:-30}" \
-      claude -p - --allowedTools "" --output-format json 2>/dev/null || true)"
-  [ -n "$raw" ] && [ -z "$(claude_error "$raw")" ] || return 1
-  # Haiku-class first (that's what the hooks want), then everything else.
-  printf '%s' "$raw" | jq -r '(.modelUsage // {} | keys) as $k
-    | ($k | map(select(test("haiku"; "i"))))[]?, ($k | map(select(test("haiku"; "i") | not)))[]?' \
-    2>/dev/null || return 1
-}
+models_in_use() { provider_models_in_use; }
 
 # Model ids to try, best (cheapest/fastest) first. On Bedrock the ids are
 # account-specific, so ask AWS for the real ones rather than guessing; the
 # static entries are only a fallback for when the aws CLI isn't around.
-model_candidates() {
-  local backend; backend="$(agents_backend)"
-  if [ "$backend" = "bedrock" ]; then
-    if command -v aws >/dev/null 2>&1; then
-      # Inference profiles first (what `global.anthropic.*` ids are), then
-      # on-demand foundation models. Haiku before Sonnet, newest first.
-      aws bedrock list-inference-profiles --query \
-        'inferenceProfileSummaries[].inferenceProfileId' --output text 2>/dev/null \
-        | tr '\t' '\n' | grep -i 'anthropic.*haiku' | sort -r
-      aws bedrock list-foundation-models --by-provider anthropic --query \
-        'modelSummaries[].modelId' --output text 2>/dev/null \
-        | tr '\t' '\n' | grep -i haiku | sort -r
-    fi
-    echo "global.anthropic.claude-haiku-4-5-20251001-v1:0"
-    echo "us.anthropic.claude-haiku-4-5-20251001-v1:0"
-  elif [ "$backend" = "vertex" ]; then
-    echo "claude-haiku-4-5@20251001"
-    echo "claude-haiku-4-5"
-  else
-    echo "claude-haiku-4-5"
-    echo "haiku"
-  fi
-}
+model_candidates() { provider_candidates; }
 
 # Print the first candidate this backend accepts and return 0. Prints nothing
 # and still returns 0 when only Claude Code's own default works — that is a
@@ -341,7 +271,9 @@ detect_model() {
   #    exact opposite of wanting a cheap, fast reviewer.
   while IFS= read -r c; do
     [ -n "$c" ] || continue
-    case "$c" in *[Hh]aiku*) ;; *) continue ;; esac
+    case "$(printf %s "$c" | tr "[:upper:]" "[:lower:]")" in
+      *"$(provider_fast_class)"*) ;; *) continue ;;
+    esac
     if probe_model "$c"; then printf '%s\n' "$c"; return 0; fi
   done <<< "$(models_in_use 2>/dev/null || true)"
   # 2. Guess from the backend's known id shapes.
@@ -361,11 +293,54 @@ write_model_config() {
   dir="$(dirname "$CLAUDE_AGENTS_CONFIG")"
   mkdir -p "$dir"
   {
-    echo "# Written by \`claude-agents setup\`. Edit freely; the environment"
-    echo "# variable CLAUDE_AGENTS_MODEL still overrides whatever is set here."
-    echo "# An empty value means: pass no --model and let Claude Code choose."
+    echo "# Written by \`claude-agents setup\`. Edit freely; the matching"
+    echo "# environment variables still override whatever is set here."
+    echo "# An empty model means: pass no --model and let the CLI choose."
+    echo "CLAUDE_AGENTS_PROVIDER='${2:-$CLAUDE_AGENTS_PROVIDER}'"
     echo "CLAUDE_AGENTS_MODEL='$id'"
   } > "$CLAUDE_AGENTS_CONFIG"
+}
+
+
+# ------------------------------------------------------------------ skip ledger
+# Failing open is intentional: a broken reviewer must never wedge a push. But an
+# unreviewed push that looks reviewed is the failure mode this whole codebase
+# keeps rediscovering, so every skip is announced loudly *and* recorded, so it
+# can still be found after the push output has scrolled away.
+CLAUDE_AGENTS_SKIP_LOG="${CLAUDE_AGENTS_SKIP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-agents/skipped.log}"
+
+# Args: <reason>. Prints an unmissable banner, appends a TSV record, and runs
+# CLAUDE_AGENTS_ON_SKIP if set (for desktop notifications, Slack, etc).
+record_skip() {
+  local reason="$1" repo range ts
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  repo="$(basename "$(git rev-parse --show-toplevel 2>/dev/null || echo unknown)")"
+  range="${CLAUDE_AGENTS_SKIP_RANGE:-?}"
+
+  printf '\033[41;97m %s \033[0m\n' "REVIEW SKIPPED — this push was NOT reviewed"
+  printf '\033[31m  reason: %s\033[0m\n' "$reason"
+  printf '\033[31m  logged: %s\033[0m\n' "$CLAUDE_AGENTS_SKIP_LOG"
+
+  mkdir -p "$(dirname "$CLAUDE_AGENTS_SKIP_LOG")" 2>/dev/null || true
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$ts" "$repo" "$range" "$CLAUDE_AGENTS_MODEL_LABEL" "$reason" \
+    >> "$CLAUDE_AGENTS_SKIP_LOG" 2>/dev/null || true
+
+  # Never let the notifier itself break the push.
+  [ -n "${CLAUDE_AGENTS_ON_SKIP:-}" ] && \
+    CLAUDE_AGENTS_SKIP_REASON="$reason" sh -c "$CLAUDE_AGENTS_ON_SKIP" >/dev/null 2>&1 || true
+  return 0
+}
+
+# Recent skips, newest first. Args: [count]
+recent_skips() {
+  [ -r "$CLAUDE_AGENTS_SKIP_LOG" ] || return 1
+  tail -n "${1:-5}" "$CLAUDE_AGENTS_SKIP_LOG" | tail -r 2>/dev/null \
+    || tail -n "${1:-5}" "$CLAUDE_AGENTS_SKIP_LOG" | sed '1!G;h;$!d'
+}
+
+skip_count() {
+  [ -r "$CLAUDE_AGENTS_SKIP_LOG" ] && wc -l < "$CLAUDE_AGENTS_SKIP_LOG" | tr -d ' ' || echo 0
 }
 
 # Run the blocking reviewer over a diff spec (a range like origin/main..HEAD, a
@@ -373,6 +348,7 @@ write_model_config() {
 # is 'block'; empty/unparseable output fails open (returns 0). Args: <spec>.
 run_review() {
   local spec="$1" diff brain prompt raw t0="$SECONDS"
+  export CLAUDE_AGENTS_SKIP_RANGE="$spec"
   diff="$(agent_diff "$spec")"
   [ -z "$diff" ] && { echo "  (nothing to review)"; return 0; }
   brain="$(load_brain)"
@@ -403,10 +379,12 @@ $diff"
     echo "  reviewer: no response within ${CLAUDE_AGENTS_TIMEOUT}s — allowing."
     echo "    the model may be too slow for this diff; raise CLAUDE_AGENTS_TIMEOUT,"
     echo "    or pick a faster model (run: claude-agents doctor)"
+    record_skip "no response within ${CLAUDE_AGENTS_TIMEOUT}s (timeout)"
     return 0
   elif [ -n "$err" ]; then
     echo "  reviewer: model call failed — $err"
     echo "    allowing the push; run 'claude-agents doctor' to diagnose"
+    record_skip "model call failed — $err"
     return 0
   fi
 
@@ -416,6 +394,7 @@ $diff"
     echo "  reviewer: expected JSON, got prose — allowing. First 200 chars:"
     printf '%s\n' "$raw" | head -c 200 | sed 's/^/    /'
     echo
+    record_skip "reviewer returned prose, not JSON"
     return 0
   fi
   raw="$parsed"

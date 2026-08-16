@@ -6,9 +6,13 @@ set -euo pipefail
 Q="$*"
 [ -z "$Q" ] && { echo "usage: ask \"your question about this codebase\""; exit 1; }
 
-# Let Claude read the repo to answer. Read-only tools.
-claude -p "Answer this question about the current codebase. Cite the specific files
+# Let the model read the repo to answer. Read-only tools, via the adapter so
+# this works on whichever CLI is configured.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$DIR/lib.sh"
+
+provider_ask "Answer this question about the current codebase. Cite the specific files
 and functions involved. If you're unsure, say what you'd need to check.
 
-Question: $Q" \
-  --allowedTools "Read,Grep,Glob"
+Question: $Q"

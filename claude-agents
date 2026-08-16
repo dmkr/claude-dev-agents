@@ -2,7 +2,7 @@
 # claude-agents — local multi-agent dev setup driven by `claude -p`.
 #
 # Usage:
-#   claude-agents setup            one-time machine wiring (global CLAUDE.md, daily miner)
+#   claude-agents setup [--provider claude|codex]   one-time machine wiring
 #   claude-agents install [PATH]   install git hooks into a repo (default: cwd)
 #   claude-agents uninstall        remove machine wiring (repo hooks stay)
 #   claude-agents mine             run the cross-repo lesson miner now
@@ -77,7 +77,8 @@ cmd_doctor() {
     echo "Review model:"
     # shellcheck source=libexec/lib.sh
     . "$LIBEXEC/lib.sh"
-    c_info "backend:  $(agents_backend)"
+    c_info "provider: $CLAUDE_AGENTS_PROVIDER ($(command -v "$(provider_cli)" 2>/dev/null || echo "NOT ON PATH"))"
+    c_info "backend:  $(provider_backend)"
     c_info "resolved: $CLAUDE_AGENTS_MODEL_LABEL"
     c_info "effort:   ${CLAUDE_AGENTS_EFFORT:-<inherited from settings>}"
     c_info "timeout:  ${CLAUDE_AGENTS_TIMEOUT}s per call"
@@ -110,6 +111,28 @@ cmd_doctor() {
 
 # ---------------------------------------------------------------- setup
 cmd_setup() {
+  # Which CLI to use is recorded in the config file rather than relying on an
+  # exported variable: git hooks do not inherit a GUI client's environment, so
+  # an export alone silently reverts to auto-detection.
+  local want_provider=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --provider) want_provider="${2:-}"; shift 2 ;;
+      --provider=*) want_provider="${1#*=}"; shift ;;
+      *) shift ;;
+    esac
+  done
+  if [ -n "$want_provider" ]; then
+    if [ ! -r "$LIBEXEC/providers/$want_provider.sh" ]; then
+      local avail; avail="$(cd "$LIBEXEC/providers" && ls *.sh 2>/dev/null | sed 's/\.sh$//' | tr '\n' ' ')"
+      die "unknown provider '$want_provider' (available: ${avail:-none})"
+    fi
+    if ! command -v "$want_provider" >/dev/null 2>&1; then
+      c_warn "'$want_provider' is not on PATH — hooks will fail until it is installed"
+    fi
+    export CLAUDE_AGENTS_PROVIDER="$want_provider"
+  fi
+
   echo "Machine setup:"
   cmd_doctor --no-probe >/dev/null 2>&1 || { cmd_doctor --no-probe; die "dependencies missing"; }
   c_ok "dependencies present"
@@ -130,8 +153,15 @@ cmd_setup() {
   # Capture before sourcing: lib.sh *resolves* CLAUDE_AGENTS_MODEL to a default,
   # so checking it afterwards would report every machine as user-pinned.
   local pinned="${CLAUDE_AGENTS_MODEL+yes}" pinned_value="${CLAUDE_AGENTS_MODEL:-}"
+  local both=""
+  command -v claude >/dev/null 2>&1 && command -v codex >/dev/null 2>&1 && both=yes
   # shellcheck source=libexec/lib.sh
   . "$LIBEXEC/lib.sh"
+  c_ok "provider: $CLAUDE_AGENTS_PROVIDER"
+  if [ -n "$both" ] && [ -z "$want_provider" ]; then
+    c_info "both claude and codex are installed; chose $CLAUDE_AGENTS_PROVIDER"
+    c_info "to switch: claude-agents setup --provider codex"
+  fi
   if [ -n "$pinned" ]; then
     c_info "model pinned by environment: ${pinned_value:-<Claude Code default>} (not probing)"
   else
@@ -143,7 +173,7 @@ cmd_setup() {
     else
       write_model_config "$detected"
       if [ -n "$detected" ]; then c_ok "model: $detected -> $CLAUDE_AGENTS_CONFIG"
-      else c_ok "model: Claude Code's default -> $CLAUDE_AGENTS_CONFIG"; fi
+      else c_ok "model: $(provider_cli)'s default -> $CLAUDE_AGENTS_CONFIG"; fi
     fi
   fi
 
@@ -215,6 +245,20 @@ cmd_uninstall() {
 cmd_status() {
   echo "claude-agents $VERSION"
   echo "  libexec: $LIBEXEC"
+
+  # Skipped reviews are the thing most worth knowing and easiest to miss: the
+  # push already succeeded and its output has scrolled away. Show them first.
+  # shellcheck source=libexec/lib.sh
+  . "$LIBEXEC/lib.sh" 2>/dev/null || true
+  if [ "$(skip_count)" != "0" ]; then
+    echo
+    c_bad "$(skip_count) review(s) SKIPPED — those pushes were not reviewed"
+    recent_skips 3 | while IFS="$(printf '\t')" read -r ts repo range model reason; do
+      c_warn "$ts  $repo  $range  — $reason"
+    done
+    c_info "full log: $CLAUDE_AGENTS_SKIP_LOG"
+  fi
+
   echo
   echo "Machine:"
   [ -f "$HOME/.claude/CLAUDE.md" ] && c_ok "global CLAUDE.md present" || c_warn "no global CLAUDE.md (run: claude-agents setup)"
