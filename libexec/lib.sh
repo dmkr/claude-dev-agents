@@ -299,11 +299,54 @@ write_model_config() {
   } > "$CLAUDE_AGENTS_CONFIG"
 }
 
+
+# ------------------------------------------------------------------ skip ledger
+# Failing open is intentional: a broken reviewer must never wedge a push. But an
+# unreviewed push that looks reviewed is the failure mode this whole codebase
+# keeps rediscovering, so every skip is announced loudly *and* recorded, so it
+# can still be found after the push output has scrolled away.
+CLAUDE_AGENTS_SKIP_LOG="${CLAUDE_AGENTS_SKIP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-agents/skipped.log}"
+
+# Args: <reason>. Prints an unmissable banner, appends a TSV record, and runs
+# CLAUDE_AGENTS_ON_SKIP if set (for desktop notifications, Slack, etc).
+record_skip() {
+  local reason="$1" repo range ts
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  repo="$(basename "$(git rev-parse --show-toplevel 2>/dev/null || echo unknown)")"
+  range="${CLAUDE_AGENTS_SKIP_RANGE:-?}"
+
+  printf '\033[41;97m %s \033[0m\n' "REVIEW SKIPPED — this push was NOT reviewed"
+  printf '\033[31m  reason: %s\033[0m\n' "$reason"
+  printf '\033[31m  logged: %s\033[0m\n' "$CLAUDE_AGENTS_SKIP_LOG"
+
+  mkdir -p "$(dirname "$CLAUDE_AGENTS_SKIP_LOG")" 2>/dev/null || true
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$ts" "$repo" "$range" "$CLAUDE_AGENTS_MODEL_LABEL" "$reason" \
+    >> "$CLAUDE_AGENTS_SKIP_LOG" 2>/dev/null || true
+
+  # Never let the notifier itself break the push.
+  [ -n "${CLAUDE_AGENTS_ON_SKIP:-}" ] && \
+    CLAUDE_AGENTS_SKIP_REASON="$reason" sh -c "$CLAUDE_AGENTS_ON_SKIP" >/dev/null 2>&1 || true
+  return 0
+}
+
+# Recent skips, newest first. Args: [count]
+recent_skips() {
+  [ -r "$CLAUDE_AGENTS_SKIP_LOG" ] || return 1
+  tail -n "${1:-5}" "$CLAUDE_AGENTS_SKIP_LOG" | tail -r 2>/dev/null \
+    || tail -n "${1:-5}" "$CLAUDE_AGENTS_SKIP_LOG" | sed '1!G;h;$!d'
+}
+
+skip_count() {
+  [ -r "$CLAUDE_AGENTS_SKIP_LOG" ] && wc -l < "$CLAUDE_AGENTS_SKIP_LOG" | tr -d ' ' || echo 0
+}
+
 # Run the blocking reviewer over a diff spec (a range like origin/main..HEAD, a
 # ref like HEAD, or --cached). Prints findings. Returns 1 only when the verdict
 # is 'block'; empty/unparseable output fails open (returns 0). Args: <spec>.
 run_review() {
   local spec="$1" diff brain prompt raw t0="$SECONDS"
+  export CLAUDE_AGENTS_SKIP_RANGE="$spec"
   diff="$(agent_diff "$spec")"
   [ -z "$diff" ] && { echo "  (nothing to review)"; return 0; }
   brain="$(load_brain)"
@@ -334,10 +377,12 @@ $diff"
     echo "  reviewer: no response within ${CLAUDE_AGENTS_TIMEOUT}s — allowing."
     echo "    the model may be too slow for this diff; raise CLAUDE_AGENTS_TIMEOUT,"
     echo "    or pick a faster model (run: claude-agents doctor)"
+    record_skip "no response within ${CLAUDE_AGENTS_TIMEOUT}s (timeout)"
     return 0
   elif [ -n "$err" ]; then
     echo "  reviewer: model call failed — $err"
     echo "    allowing the push; run 'claude-agents doctor' to diagnose"
+    record_skip "model call failed — $err"
     return 0
   fi
 
@@ -347,6 +392,7 @@ $diff"
     echo "  reviewer: expected JSON, got prose — allowing. First 200 chars:"
     printf '%s\n' "$raw" | head -c 200 | sed 's/^/    /'
     echo
+    record_skip "reviewer returned prose, not JSON"
     return 0
   fi
   raw="$parsed"

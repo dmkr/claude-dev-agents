@@ -134,6 +134,47 @@ for p in "$ROOT"/libexec/providers/*.sh; do
   if [ -n "$err" ]; then ok "$name reports a failed call"; else bad "$name reports a failed call" "provider_error returned empty"; fi
 done
 
+
+# ---------------------------------------------------------------- skip ledger
+# Failing open is fine; failing open *silently* is not. Every skip must be
+# announced and recorded, and a clean review must never record one — a ledger
+# that cries wolf gets ignored, which returns us to invisible skips.
+section "Skip ledger"
+LOG="$(mktemp)"; rm -f "$LOG"
+skip_case() { # <provider_raw body> -> prints run output
+  cd "$ROOT" && CLAUDE_AGENTS_SKIP_LOG="$LOG" bash -c "
+    . ./libexec/lib.sh
+    set +e
+    agent_diff() { printf 'diff --git a/x b/x\n+y\n'; }
+    load_brain()  { printf ''; }
+    provider_raw() { $1; }
+    run_review HEAD" 2>&1
+}
+
+out="$(skip_case 'printf ""')"
+case "$out" in *"REVIEW SKIPPED"*) ok "timeout announces a skip" ;; *) bad "timeout announces a skip" "$out" ;; esac
+is "timeout writes one ledger entry" "$(wc -l < "$LOG" | tr -d ' ')" "1"
+
+out="$(skip_case 'printf "%s" "{\"is_error\":true,\"api_error_status\":404,\"result\":\"nope\"}"')"
+case "$out" in *"REVIEW SKIPPED"*) ok "API error announces a skip" ;; *) bad "API error announces a skip" "$out" ;; esac
+is "ledger now has two entries" "$(wc -l < "$LOG" | tr -d ' ')" "2"
+case "$(cat "$LOG")" in *404*) ok "ledger records the reason" ;; *) bad "ledger records the reason" ;; esac
+
+rm -f "$LOG"
+out="$(skip_case 'printf "%s" "{\"is_error\":false,\"result\":\"{\\\"findings\\\":[],\\\"verdict\\\":\\\"pass\\\"}\"}"')"
+case "$out" in *"REVIEW SKIPPED"*) bad "clean review records no skip" "announced a skip" ;; *) ok "clean review records no skip" ;; esac
+is "clean review leaves the ledger empty" "$([ -f "$LOG" ] && wc -l < "$LOG" | tr -d ' ' || echo 0)" "0"
+
+# The notifier must never be able to break a push.
+out="$(cd "$ROOT" && CLAUDE_AGENTS_SKIP_LOG="$LOG" CLAUDE_AGENTS_ON_SKIP='exit 7' bash -c "
+  . ./libexec/lib.sh
+  set +e
+  agent_diff() { printf 'diff\n'; }; load_brain() { printf ''; }
+  provider_raw() { printf ''; }
+  run_review HEAD >/dev/null 2>&1; echo \"RC=\$?\"" 2>&1)"
+is "a failing notifier still allows the push" "$(printf '%s' "$out" | sed -n 's/^RC=//p')" "0"
+rm -f "$LOG"
+
 # ---------------------------------------------------------------- summary
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

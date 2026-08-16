@@ -215,6 +215,20 @@ cmd_uninstall() {
 cmd_status() {
   echo "claude-agents $VERSION"
   echo "  libexec: $LIBEXEC"
+
+  # Skipped reviews are the thing most worth knowing and easiest to miss: the
+  # push already succeeded and its output has scrolled away. Show them first.
+  # shellcheck source=libexec/lib.sh
+  . "$LIBEXEC/lib.sh" 2>/dev/null || true
+  if [ "$(skip_count)" != "0" ]; then
+    echo
+    c_bad "$(skip_count) review(s) SKIPPED — those pushes were not reviewed"
+    recent_skips 3 | while IFS="$(printf '\t')" read -r ts repo range model reason; do
+      c_warn "$ts  $repo  $range  — $reason"
+    done
+    c_info "full log: $CLAUDE_AGENTS_SKIP_LOG"
+  fi
+
   echo
   echo "Machine:"
   [ -f "$HOME/.claude/CLAUDE.md" ] && c_ok "global CLAUDE.md present" || c_warn "no global CLAUDE.md (run: claude-agents setup)"
