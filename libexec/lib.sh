@@ -76,10 +76,30 @@ agent_only_docs() {
 # below, which is why the file is read before any of the fallbacks apply. The
 # file also survives the environment git hooks *don't* inherit — a GUI client
 # never sources ~/.zshrc, so an exported var alone silently reverts to default.
-# ------------------------------------------------------------------- provider
-# Which CLI backs the agents. Auto-detects to whichever is installed, so an
-# existing install keeps working untouched. The adapter files are the only
-# place that knows CLI-specific flags or output shapes.
+# ------------------------------------------------------- config, then provider
+# Order matters. The config file has to be read BEFORE the adapter is sourced:
+#选 the provider first and the file could set CLAUDE_AGENTS_PROVIDER=codex
+# afterwards, leaving the variable saying "codex" while the claude adapter was
+# already loaded — every label, doctor line and ledger entry would then name a
+# CLI that never ran.
+CLAUDE_AGENTS_CONFIG="${CLAUDE_AGENTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-agents/config}"
+
+# Environment beats the file, for both keys. Set-but-empty and unset are
+# different answers for the model: an empty value is setup recording "this
+# backend only works with the CLI's own default, so pass no --model", and
+# treating it as unset would reintroduce the 404 setup probed its way around.
+_ca_env_model_defined="${CLAUDE_AGENTS_MODEL+yes}"
+_ca_env_model="${CLAUDE_AGENTS_MODEL:-}"
+_ca_env_provider="${CLAUDE_AGENTS_PROVIDER:-}"
+if [ -r "$CLAUDE_AGENTS_CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CLAUDE_AGENTS_CONFIG"
+fi
+[ -n "$_ca_env_model_defined" ] && CLAUDE_AGENTS_MODEL="$_ca_env_model"
+[ -n "$_ca_env_provider" ] && CLAUDE_AGENTS_PROVIDER="$_ca_env_provider"
+
+# Which CLI backs the agents: env > config file > whichever binary is installed.
+# claude wins a tie so existing installs keep behaving exactly as before.
 CLAUDE_AGENTS_PROVIDER="${CLAUDE_AGENTS_PROVIDER:-}"
 if [ -z "$CLAUDE_AGENTS_PROVIDER" ]; then
   if command -v claude >/dev/null 2>&1; then CLAUDE_AGENTS_PROVIDER=claude
@@ -96,9 +116,7 @@ else
 fi
 unset _ca_lib_dir
 
-CLAUDE_AGENTS_CONFIG="${CLAUDE_AGENTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-agents/config}"
-
-# Shell env first, then Claude Code's settings. "0"/"false" count as off.
+# Shell env first, then the CLI's own settings files. "0"/"false" count as off.
 claude_env_or_setting() {
   local key="$1" v
   eval "v=\"\${$key:-}\""
@@ -107,20 +125,6 @@ claude_env_or_setting() {
   printf '%s' "$v"
 }
 
-# Set-but-empty and unset are different answers here: an empty value is setup's
-# way of recording "this backend only works with Claude Code's own default, so
-# pass no --model". Falling through to the id-guessing below in that case would
-# reintroduce exactly the 404 setup just probed its way around — so track
-# whether the value was *defined* (${x+y}), not whether it is non-empty.
-_ca_env_defined="${CLAUDE_AGENTS_MODEL+yes}"
-_ca_env_value="${CLAUDE_AGENTS_MODEL:-}"
-if [ -r "$CLAUDE_AGENTS_CONFIG" ]; then
-  # shellcheck disable=SC1090
-  . "$CLAUDE_AGENTS_CONFIG"
-fi
-# Environment beats the file.
-[ -n "$_ca_env_defined" ] && CLAUDE_AGENTS_MODEL="$_ca_env_value"
-
 if [ -z "${CLAUDE_AGENTS_MODEL+yes}" ]; then
   CLAUDE_AGENTS_MODEL="$(claude_env_or_setting ANTHROPIC_DEFAULT_HAIKU_MODEL)"
   [ -z "$CLAUDE_AGENTS_MODEL" ] \
@@ -128,10 +132,10 @@ if [ -z "${CLAUDE_AGENTS_MODEL+yes}" ]; then
   # The adapter decides whether this backend has an id we can safely assume.
   [ -z "$CLAUDE_AGENTS_MODEL" ] && CLAUDE_AGENTS_MODEL="$(provider_default_model)"
 fi
-unset _ca_env_defined _ca_env_value
+unset _ca_env_model_defined _ca_env_model _ca_env_provider
 
-# An empty model means "let Claude Code decide" — omit the flag entirely rather
-# than passing --model "". Built as an array so the empty case adds no argument.
+# An empty model means "let the CLI decide" — omit the flag entirely rather than
+# passing --model "". Built as an array so the empty case adds no argument.
 CLAUDE_AGENTS_MODEL_ARGS=()
 CLAUDE_AGENTS_MODEL_LABEL="$(provider_cli)'s default model"
 if [ -n "$CLAUDE_AGENTS_MODEL" ]; then
@@ -139,9 +143,6 @@ if [ -n "$CLAUDE_AGENTS_MODEL" ]; then
   CLAUDE_AGENTS_MODEL_LABEL="$CLAUDE_AGENTS_MODEL"
 fi
 
-# 90s was too tight: a 13.6k-char diff against Haiku measured 71s and 87s on
-# repeat runs, so ordinary latency variance alone pushed reviews over the cap —
-# and a timeout fails open, meaning the push went unreviewed.
 CLAUDE_AGENTS_TIMEOUT="${CLAUDE_AGENTS_TIMEOUT:-180}"
 
 # The hooks inherit interactive settings, including effortLevel. On a
@@ -292,9 +293,10 @@ write_model_config() {
   dir="$(dirname "$CLAUDE_AGENTS_CONFIG")"
   mkdir -p "$dir"
   {
-    echo "# Written by \`claude-agents setup\`. Edit freely; the environment"
-    echo "# variable CLAUDE_AGENTS_MODEL still overrides whatever is set here."
-    echo "# An empty value means: pass no --model and let Claude Code choose."
+    echo "# Written by \`claude-agents setup\`. Edit freely; the matching"
+    echo "# environment variables still override whatever is set here."
+    echo "# An empty model means: pass no --model and let the CLI choose."
+    echo "CLAUDE_AGENTS_PROVIDER='${2:-$CLAUDE_AGENTS_PROVIDER}'"
     echo "CLAUDE_AGENTS_MODEL='$id'"
   } > "$CLAUDE_AGENTS_CONFIG"
 }

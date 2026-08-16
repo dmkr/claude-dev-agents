@@ -41,6 +41,33 @@ for p in "$ROOT"/libexec/providers/*.sh; do
   done
 done
 
+
+# ---------------------------------------------------------------- provider
+# The config file must be read BEFORE the adapter is sourced. Selecting first
+# let a config-set provider update the variable while the other adapter was
+# already loaded — labels, doctor and the ledger would all name a CLI that
+# never ran.
+section "Provider selection"
+prov() { # <config contents|-> [env...]
+  local cfg="$1"; shift
+  local tmp; tmp="$(mktemp)"
+  if [ "$cfg" = "-" ]; then rm -f "$tmp"; else printf '%s\n' "$cfg" > "$tmp"; fi
+  env -i HOME="$HOME" PATH="$PATH" CLAUDE_AGENTS_CONFIG="$tmp" "$@" \
+    bash -c "cd '$ROOT' && . ./libexec/lib.sh && printf '%s|%s' \"\$CLAUDE_AGENTS_PROVIDER\" \"\$(provider_cli)\"" 2>/dev/null
+  rm -f "$tmp"
+}
+is "config selects the adapter (no mismatch)" "$(prov "CLAUDE_AGENTS_PROVIDER=codex")"          "codex|codex"
+is "env overrides the config file"            "$(prov "CLAUDE_AGENTS_PROVIDER=codex" CLAUDE_AGENTS_PROVIDER=claude)" "claude|claude"
+is "variable and adapter never disagree"      "$(prov "CLAUDE_AGENTS_PROVIDER=claude")"         "claude|claude"
+
+# An unknown provider must fail loudly rather than silently falling back.
+if env -i HOME="$HOME" PATH="$PATH" CLAUDE_AGENTS_PROVIDER=nope \
+     bash -c "cd '$ROOT' && . ./libexec/lib.sh" >/dev/null 2>&1; then
+  bad "unknown provider is rejected"
+else
+  ok "unknown provider is rejected"
+fi
+
 # ---------------------------------------------------------------- helpers
 section "is_json / extract_json"
 # shellcheck source=../libexec/lib.sh

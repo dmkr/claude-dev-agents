@@ -24,6 +24,19 @@ claude-agents setup                        # one-time machine wiring
 cd ~/code/some-repo && claude-agents install   # per repo
 ```
 
+Pick the CLI that backs the agents (defaults to whichever is installed;
+`claude` wins if both are):
+
+```bash
+claude-agents setup --provider claude   # Anthropic Claude Code
+claude-agents setup --provider codex    # OpenAI Codex
+```
+
+The choice is recorded in `~/.config/claude-agents/config`, not just exported,
+because git hooks do not inherit a GUI client's environment. `CLAUDE_AGENTS_PROVIDER`
+still overrides the file for a one-off run, and `claude-agents doctor` reports
+which provider and binary are actually in use.
+
 ## Commands
 
 | Command | What it does |
