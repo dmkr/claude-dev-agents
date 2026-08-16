@@ -49,14 +49,16 @@
 #               Claude exits 0 with is_error in the body. An adapter that copied
 #               the Claude logic would read a failed codex run as a clean pass.
 #
-# Retries:      The default retry loop is slow and eats the fail-open budget: an
-#               unauthenticated call took 19s across 9 reconnect attempts. These
-#               are PER-PROVIDER keys (top-level ones are silently ignored):
-#                 -c model_providers.<p>.request_max_retries=N
-#                 -c model_providers.<p>.stream_max_retries=N
-#               Measured time-to-failure: default 19s (9 reconnects), N=1 -> 1s
-#               (0 reconnects), N=0 -> 0s. Default here is 1: fast, but still
-#               tolerant of a single blip.
+# Retries:      The default retry loop is slow: an unauthenticated call took 19s
+#               across 9 reconnects. It CANNOT be tuned per-provider for OpenAI:
+#               `model_providers.openai` is a reserved built-in and overriding
+#               it fails with "Built-in providers cannot be overridden". An
+#               earlier measurement here claimed 19s -> 1s from those keys; that
+#               was wrong — logged out, the config rejection was masked by the
+#               auth failure, so what looked like a fast retry was Codex exiting
+#               instantly on a bad config. The 19s applies only to auth-style
+#               failures, which are persistent misconfigurations rather than
+#               transient; a bad model id already fails in 3s.
 #
 # Config:       ~/.codex/config.toml (TOML, not JSON — provider_setting_env
 #               cannot reuse jq). CODEX_HOME relocates it; verified honoured.
@@ -81,42 +83,87 @@ _codex_unimplemented() {
 
 provider_setting_env() { printf ''; }
 
-provider_backend() { echo "unimplemented"; }
+provider_backend() { echo "openai"; }
 
-# Measured: default retries cost 19s per failure, N=1 costs 1s. Keys are
-# per-provider; CLAUDE_AGENTS_CODEX_PROVIDER selects which provider block.
 provider_init_perf_args() {
-  local p="${CLAUDE_AGENTS_CODEX_PROVIDER:-openai}" n="${CLAUDE_AGENTS_CODEX_RETRIES:-1}"
-  CLAUDE_AGENTS_PERF_ARGS=(
-    --sandbox read-only --ephemeral --skip-git-repo-check
-    -c "model_providers.$p.request_max_retries=$n"
-    -c "model_providers.$p.stream_max_retries=$n"
-  )
+  # Verified safe and non-mutating: read-only sandbox, no session files, and no
+  # git-repo requirement (hooks may run in odd working directories).
+  CLAUDE_AGENTS_PERF_ARGS=(--sandbox read-only --ephemeral --skip-git-repo-check)
 }
 
-# Must emit an envelope provider_error/provider_result can read, or empty.
-provider_raw() { _codex_unimplemented; printf ''; }
+# codex has no single-envelope output mode, so synthesise one for the shared
+# code: {exit, text, error}. Emitting EMPTY on timeout is deliberate — that is
+# the signal run_review uses to distinguish a timeout from an API error.
+provider_raw() {
+  local dir rc err text
+  dir="$(mktemp -d)"
+  run_timeout "$CLAUDE_AGENTS_TIMEOUT" \
+    codex exec - --json -o "$dir/last.txt" \
+    ${CLAUDE_AGENTS_MODEL_ARGS[@]+"${CLAUDE_AGENTS_MODEL_ARGS[@]}"} \
+    ${CLAUDE_AGENTS_PERF_ARGS[@]+"${CLAUDE_AGENTS_PERF_ARGS[@]}"} \
+    >"$dir/events.jsonl" 2>"$dir/stderr.txt"
+  rc=$?
+  # 124 = GNU timeout; 143/137 = SIGTERM/SIGKILL from the portable fallback.
+  case "$rc" in 124|137|143) rm -rf "$dir"; printf ''; return 0 ;; esac
+  text="$(cat "$dir/last.txt" 2>/dev/null || true)"
+  # In --json mode the failure lands in the STDOUT event stream, not stderr:
+  # turn.failed carries .error.message, and that message is itself a JSON string
+  # holding the real API error. (Verified: stderr had zero ERROR lines here.)
+  err="$(jq -rs '([ .[] | select(.type == "turn.failed") | .error.message? // empty ]
+                 + [ .[] | select(.type == "error") | .message? // empty ])
+                | map(select(. != null and . != "")) | first // empty' \
+        "$dir/events.jsonl" 2>/dev/null || true)"
+  if [ -n "$err" ]; then
+    local unwrapped
+    unwrapped="$(printf '%s' "$err" \
+      | jq -r '((.status // "error") | tostring) + ": " + (.error.message // .message // "unknown")' 2>/dev/null || true)"
+    [ -n "$unwrapped" ] && err="$unwrapped"
+  fi
+  [ "$rc" -ne 0 ] && [ -z "$err" ] && err="exit $rc: $(tail -1 "$dir/stderr.txt" 2>/dev/null | cut -c1-160)"
+  jq -n --arg text "$text" --arg err "$err" --argjson rc "$rc" \
+    '{exit: $rc, text: $text, error: $err}' 2>/dev/null || printf ''
+  rm -rf "$dir"
+}
 
-# Must emit plain assistant text, or empty.
-provider_text() { _codex_unimplemented; printf ''; }
+provider_text() {
+  provider_result "$(provider_raw)"
+}
 
-# Must return a non-empty reason whenever the call failed. Returning empty for
-# a failed call is the dangerous direction: it reports a broken reviewer as a
-# clean pass.
-provider_error() { echo "codex provider not implemented"; }
+# Non-zero exit is authoritative: unlike Claude, codex signals failure that way.
+provider_error() {
+  printf '%s' "$1" | jq -r '
+    if ((.exit // 0) != 0) then (if (.error // "") != "" then .error else "exit \(.exit)" end)
+    else empty end' 2>/dev/null || true
+}
 
-provider_result() { printf ''; }
+provider_result() {
+  printf '%s' "$1" | jq -r 'if ((.exit // 0) != 0) then empty else (.text // empty) end' 2>/dev/null \
+    | sed 's/```json//g; s/```//g' || true
+}
 
-provider_probe() { return 1; }
+provider_probe() {
+  local id="${1:-}" args=() raw
+  [ -n "$id" ] && args=(--model "$id")
+  raw="$(printf 'Reply with the single word: ok' \
+    | run_timeout "${CLAUDE_AGENTS_PROBE_TIMEOUT:-60}" \
+      codex exec - --json -o /dev/stdout ${args[@]+"${args[@]}"} \
+      --sandbox read-only --ephemeral --skip-git-repo-check >/dev/null 2>&1; echo $?)"
+  [ "$raw" = "0" ]
+}
 
+# codex does not report the model id in its event stream, so there is nothing to
+# discover here. Returning 1 makes detect_model fall through to candidates and
+# then to the CLI's own default, which is verified to work.
 provider_models_in_use() { return 1; }
 
 provider_candidates() { printf ''; }
 
+# Empty = let codex choose. Verified working; guessing an id would risk the
+# 400 "model is not supported" seen with an invalid id.
 provider_default_model() { printf ''; }
 
 provider_fast_class() { echo "mini"; }
 
-# Must grant read-only repo inspection (the codex equivalent of
-# --allowedTools "Read,Grep,Glob") and stream the answer to stdout.
-provider_ask() { _codex_unimplemented; return 1; }
+provider_ask() {
+  codex exec "$1" --sandbox read-only --ephemeral --skip-git-repo-check
+}
